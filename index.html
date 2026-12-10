@@ -19,10 +19,10 @@
   <div class="wide">
     <p class="eyebrow">Interview prep library</p>
     <h1>Data engineering topics, one place</h1>
-    <p class="lede">104 data engineering interview topics across eight areas. Tick topics off as you go; progress stays in this browser. Start with the Spark Core path below.</p>
+    <p class="lede">110 data engineering interview topics across eight areas. Tick topics off as you go; progress stays in this browser. Start with the Spark Core path below.</p>
 
     <div class="summary">
-      <div><div class="big" id="pct">0<small>/104</small></div><div class="muted small">topics done</div></div>
+      <div><div class="big" id="pct">0<small>/110</small></div><div class="muted small">topics done</div></div>
       <div class="sectbars" id="sectbars"></div>
     </div>
 
@@ -150,7 +150,13 @@ const GROUPS=[
   ["File splits, non-splittable formats and small files at read time",RI+"#files","read"],
   ["Distributed REST API ingestion (mapPartitions / mapInPandas)",RI+"#apis","read"],
   ["Batch reads from Kafka: offset ranges and partitions",RI+"#kafka","read"],
-  ["Choosing a read strategy per source (pushdown, extracts, federation)",RI+"#strategy","read"]]},
+  ["Choosing a read strategy per source (pushdown, extracts, federation)",RI+"#strategy","read"],
+  ["Serialization: Java vs Kryo, and why DataFrames rarely need it",TD+"#serialization","tune"],
+  ["Long lineage and plan growth: checkpoint vs localCheckpoint",TD+"#lineage","tune"],
+  ["Cost of sorting: orderBy vs sortWithinPartitions vs top-N",TD+"#sorting","tune"],
+  ["Bucketing: shuffle-free joins and its limits",TD+"#bucketing","tune"],
+  ["Processing nested JSON efficiently",TD+"#nested-json","tune"],
+  ["Common Spark tuning myths: popular fixes that are wrong",TD+"#myths","tune"]]},
  {id:"stream",name:"Structured Streaming",items:[
   ["Different output modes in Structured Streaming",SF+"#output-modes","sfun"],
   ["How to handle late data in Structured Streaming",SS+"#watermarks","sstate"],

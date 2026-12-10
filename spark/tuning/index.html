@@ -170,7 +170,7 @@
     <div class="paths">
       <a class="mod" href="deep-dive.html">
         <span class="n">Deep dive</span><b>The tuning levers, in depth</b>
-        <p>The shuffle checklist and accidental shuffles, repartition vs coalesce side by side, the coalesce(1) trap, storage levels, GC and Python overhead, and Databricks specifics.</p>
+        <p>The shuffle checklist, repartition vs coalesce, the coalesce(1) trap, storage levels, GC, serialization and Kryo, lineage and checkpointing, sorting cost, bucketing, nested JSON, Databricks specifics, and popular fixes that are wrong.</p>
       </a>
       <a class="mod" href="examples.html">
         <span class="n">Examples</span><b>Size it, then fix the skew</b>
@@ -227,7 +227,7 @@
   $("dbgReset").addEventListener("click",()=>{i=0;render()});
   render();
 
-  const KEY="de-learning-done-v2",items=[[14,"Reading the Spark UI to debug a slow job"],[15,"Reduce shuffle operations"],[16,"Data skew and how it affects a Spark job"],[17,"Salting technique for skewed joins"],[18,"OOM errors: how to analyse and resolve"],[19,"Disk spill and how to manage it"],[20,"Small-file problem and how to fix it"],[21,"Repartition vs coalesce"],[22,"Spark executor selection and optimization"],[23,"Cache vs persist and storage levels"]];
+  const KEY="de-learning-done-v2",items=[[14,"Reading the Spark UI to debug a slow job"],[15,"Reduce shuffle operations"],[16,"Data skew and how it affects a Spark job"],[17,"Salting technique for skewed joins"],[18,"OOM errors: how to analyse and resolve"],[19,"Disk spill and how to manage it"],[20,"Small-file problem and how to fix it"],[21,"Repartition vs coalesce"],[22,"Spark executor selection and optimization"],[23,"Cache vs persist and storage levels"],[34,"Serialization: Java vs Kryo, and why DataFrames rarely need it"],[35,"Long lineage and plan growth: checkpoint vs localCheckpoint"],[36,"Cost of sorting: orderBy vs sortWithinPartitions vs top-N"],[37,"Bucketing: shuffle-free joins and its limits"],[38,"Processing nested JSON efficiently"],[39,"Common Spark tuning myths: popular fixes that are wrong"]];
   let done={};try{done=JSON.parse(localStorage.getItem(KEY)||"{}")||{}}catch(e){}
   items.forEach(([n,t])=>{const id="spark"+n,row=document.createElement("div");row.className="topic"+(done[id]?" done":"");
     row.innerHTML=`<input type="checkbox" id="m-${id}" ${done[id]?"checked":""}><span class="num">✓</span><label class="ttl" for="m-${id}">${t}</label>`;

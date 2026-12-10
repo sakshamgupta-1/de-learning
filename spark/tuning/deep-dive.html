@@ -30,9 +30,9 @@
 
   <p class="eyebrow">Spark Core · Module 6 of 6 · Deep dive</p>
   <h1>The tuning levers, in depth</h1>
-  <p class="lede">How to cut shuffles, what <code>repartition</code> and <code>coalesce</code> really do to your stages, when caching pays off, and the GC, Python and platform details that decide the last 20%.</p>
+  <p class="lede">How to cut shuffles, what <code>repartition</code> and <code>coalesce</code> really do to your stages, when caching pays off, the GC, serialization, lineage, sorting, bucketing and nested-JSON details that decide the last 20%, and the popular "fixes" that are wrong.</p>
   <div class="toc">
-    <a href="#shuffle">Reducing shuffle</a><a href="#repartition">repartition vs coalesce</a><a href="#coalesce-trap">The coalesce(1) trap</a><a href="#cache">Cache vs persist</a><a href="#gc">GC and Python</a><a href="#platform">Databricks specifics</a><a href="#check">Check yourself</a>
+    <a href="#shuffle">Reducing shuffle</a><a href="#repartition">repartition vs coalesce</a><a href="#coalesce-trap">The coalesce(1) trap</a><a href="#cache">Cache vs persist</a><a href="#gc">GC and Python</a><a href="#serialization">Serialization and Kryo</a><a href="#lineage">Long lineage</a><a href="#sorting">Cost of sorting</a><a href="#bucketing">Bucketing</a><a href="#nested-json">Nested JSON</a><a href="#platform">Databricks specifics</a><a href="#myths">Fixes that are wrong</a><a href="#check">Check yourself</a>
   </div>
 
   <section id="shuffle">
@@ -143,6 +143,123 @@
     </ul>
   </section>
 
+  <section id="serialization">
+    <h2>Serialization: Java, Kryo and why DataFrames rarely care</h2>
+    <p>Spark serializes data whenever it leaves a JVM object: shuffles, caching in serialized form, broadcasts and results sent to the driver. What does the serializing depends on the API:</p>
+    <div class="tbl"><table>
+      <thead><tr><th>Data</th><th>Serialized by</th><th>Kryo helps?</th></tr></thead>
+      <tbody>
+        <tr><td>DataFrame / Dataset rows</td><td>Tungsten's compact binary row format (encoders), not a general serializer</td><td>Barely: rows are already binary</td></tr>
+        <tr><td>RDDs of Scala/Java objects</td><td><code>spark.serializer</code>: Java by default</td><td>Yes: smaller and faster than Java serialization, often several times</td></tr>
+        <tr><td><code>*_SER</code> caches of RDDs</td><td><code>spark.serializer</code></td><td>Yes: less memory per cached partition</td></tr>
+        <tr><td>Task closures (your functions)</td><td>Always Java serialization</td><td>No</td></tr>
+        <tr><td>PySpark rows to Python workers</td><td>Pickle, or Arrow for pandas UDFs</td><td>No: Arrow is the fix (<a href="../data-abstractions/deep-dive.html#arrow">Module 2</a>)</td></tr>
+      </tbody></table></div>
+<pre><code><span class="muted"># cluster or session config, set before the SparkContext starts</span>
+spark.serializer                     org.apache.spark.serializer.KryoSerializer
+spark.kryo.registrationRequired      true      <span class="muted"># fail fast on unregistered classes instead of writing full class names</span>
+spark.kryoserializer.buffer.max      256m      <span class="muted"># default 64m; raise it on "Kryo serialization failed: Buffer overflow"</span></code></pre>
+    <ul>
+      <li><b>Register your classes</b> (<code>conf.registerKryoClasses([...])</code> in Scala/Java). Unregistered classes still work, but Kryo writes the full class name with every object, which wastes much of the gain.</li>
+      <li><b>"Task not serializable"</b> errors are about closures, so Kryo doesn't fix them: a function captured a non-serializable object, such as a database connection. Create it inside <code>mapPartitions</code> instead.</li>
+      <li><b>Interview angle:</b> "Use Kryo" is a classic answer from the RDD era. For DataFrame pipelines, serialization overhead usually means Python UDFs (fix: built-ins or Arrow) or very wide rows, not the Java serializer.</li>
+    </ul>
+  </section>
+
+  <section id="lineage">
+    <h2>Long lineage and plan growth</h2>
+    <p>Each transformation adds to the logical plan. In a loop (iterative algorithms, graph traversals, hundreds of <code>withColumn</code> calls, a DataFrame joined to itself round after round), the plan grows every iteration. Catalyst re-analyses the whole plan on each action, so driver planning time climbs, failures recompute a long chain, and very deep plans can end in a <code>StackOverflowError</code> on the driver. Move the slider to see the plan's size by iteration:</p>
+    <div class="calc">
+      <div class="fields">
+        <label for="lnIt">Iterations<input id="lnIt" type="range" min="5" max="60" value="40"></label>
+        <label for="lnCp">Checkpoint every<select id="lnCp"><option value="0">never</option><option value="5">5 iterations</option><option value="10" selected>10 iterations</option><option value="20">20 iterations</option></select></label>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div class="wide"><div class="fig">
+<svg viewBox="0 0 860 190" role="img" aria-labelledby="lnT">
+  <title id="lnT">Plan size per loop iteration, growing steadily without checkpoints and resetting at each checkpoint</title>
+  <g id="lnBars"></g>
+</svg>
+</div></div>
+
+<div class="wrap">
+  <div class="out" id="lnOut" aria-live="polite"></div>
+  <p class="small muted">Illustrative: each iteration here adds a join, a projection and a filter (3 operators), and planning time is shown growing with the square of plan size, which is roughly how analysis of very deep plans behaves. Measure your own with the planning time in the SQL tab.</p>
+<pre><code>spark.sparkContext.setCheckpointDir("s3://bucket/checkpoints/job_x")   <span class="muted"># reliable storage</span>
+for i in range(iterations):
+    df = step(df)
+    if i % 10 == 9:
+        df = df.checkpoint()          <span class="muted"># eager by default: runs a job, writes the data, returns a DataFrame with a short plan</span>
+        <span class="muted"># df = df.localCheckpoint()   faster: executor storage, lost if an executor dies</span>
+
+<span class="muted"># many derived columns: one projection, not 300 withColumn calls</span>
+df = df.withColumns({f"f{i}": expr_i for i, expr_i in enumerate(exprs)})   <span class="muted"># Spark 3.3+</span></code></pre>
+  <ul>
+    <li><b>checkpoint()</b> writes to the checkpoint directory and cuts the lineage; recovery reads it back. <b>localCheckpoint()</b> keeps blocks on executors: quick, but not fault-tolerant.</li>
+    <li><b>cache() doesn't cut the plan</b>: it saves recomputation but the logical plan still grows.</li>
+    <li><b>On Databricks serverless</b> and Spark Connect, write the intermediate result to a table and read it back: it cuts the plan the same way and survives failures.</li>
+  </ul>
+
+  <section id="sorting">
+    <h2>The cost of sorting</h2>
+    <p>A global sort is one of the most expensive things a DataFrame can do, and it's often unnecessary. Compare three ways to "sort" 1 TB of orders:</p>
+    <div class="seg" role="tablist" aria-label="Sort" id="sortTabs">
+      <button role="tab" aria-selected="true" data-k="global">orderBy("amount")</button>
+      <button role="tab" aria-selected="false" data-k="within">sortWithinPartitions("amount")</button>
+      <button role="tab" aria-selected="false" data-k="topn">orderBy(desc("amount")).limit(100)</button>
+    </div>
+    <div class="scn" id="sortView" aria-live="polite"></div>
+    <ul>
+      <li><b><code>orderBy</code> already range-partitions</b>: Spark samples the column to pick range boundaries (an extra job), shuffles rows into those ranges, then sorts each. Adding <code>repartitionByRange</code> yourself before it doesn't help.</li>
+      <li><b>Skewed sort keys</b> (many rows with one value, or NULLs) make one range partition huge, the same skew problem as joins.</li>
+      <li><b>Before a write</b>, readers don't see row order. Use <code>sortWithinPartitions</code> for better compression and min/max statistics per file, or Z-ORDER / liquid clustering on Delta.</li>
+    </ul>
+  </section>
+
+  <section id="bucketing">
+    <h2>Bucketing: shuffle-free joins, with limits</h2>
+    <p><code>bucketBy(n, "key")</code> writes a table pre-hashed into <i>n</i> files per write by the key. When two tables are bucketed on the join key with the same number of buckets, Spark knows matching keys are already in matching buckets and skips both shuffles. Switch between the cases:</p>
+    <div class="seg" role="tablist" aria-label="Join" id="bkTabs">
+      <button role="tab" aria-selected="true" data-k="none">Not bucketed</button>
+      <button role="tab" aria-selected="false" data-k="same">Both bucketed, 64 buckets</button>
+      <button role="tab" aria-selected="false" data-k="diff">Bucketed 64 vs 32</button>
+    </div>
+    <div class="scn" id="bkView" aria-live="polite"></div>
+<pre><code>(orders.write.bucketBy(64, "customer_id").sortBy("customer_id")
+       .mode("overwrite").saveAsTable("sales.orders_b"))          <span class="muted"># metastore table: save(path) can't bucket</span>
+(customers.write.bucketBy(64, "customer_id").sortBy("customer_id")
+          .mode("overwrite").saveAsTable("sales.customers_b"))
+
+spark.table("sales.orders_b").join(spark.table("sales.customers_b"), "customer_id").explain()
+<span class="muted"># SortMergeJoin with no Exchange under either side</span></code></pre>
+    <ul>
+      <li><b>Pays off</b> for large tables joined or aggregated on the same key again and again; you pay the shuffle once, at write time.</li>
+      <li><b>Limits:</b> Spark bucketing isn't compatible with Hive bucketing; each writing task can produce up to <i>n</i> files (tasks × buckets small files); a filter or transformation that changes the key loses the benefit; and <b>Delta Lake doesn't support <code>bucketBy</code></b>.</li>
+      <li><b>On Delta</b>, liquid clustering or Z-ORDER co-locate keys to cut I/O, but joins still shuffle; broadcast and AQE do most of the work there.</li>
+    </ul>
+  </section>
+
+  <section id="nested-json">
+    <h2>Processing nested JSON efficiently</h2>
+    <ol class="rail">
+      <li><div><b>Give a schema.</b> Inferring JSON schema scans the data (all of it, or <code>samplingRatio</code> of it) before the real read. Pass a schema, or land raw strings in Bronze and parse with <code>from_json</code> and a known schema.</div></li>
+      <li><div><b>Select nested fields early.</b> <code>col("customer.address.city")</code> keeps only what you need. For Parquet and ORC, Spark reads only the selected nested fields (nested schema pruning, on by default since 3.0).</div></li>
+      <li><div><b>Explode deliberately.</b> <code>explode</code> multiplies rows, and one record with a 100,000-element array becomes one huge partition. Filter or slice arrays first, use <code>explode_outer</code> to keep empty and null arrays, and <code>inline</code> for arrays of structs.</div></li>
+      <li><div><b>Prefer higher-order functions</b> (<code>transform</code>, <code>filter</code>, <code>aggregate</code>, <code>exists</code>) over explode-then-group-back when you only need to reshape or summarise an array.</div></li>
+      <li><div><b>Flatten once</b>, in Silver, to the columns consumers need; don't re-parse JSON strings in every query. For truly semi-structured data, the <code>VARIANT</code> type (Spark 4.0, Databricks) stores it parsed and queryable.</div></li>
+    </ol>
+<pre><code>orders = (spark.table("bronze.orders_raw")                    <span class="muted"># raw JSON string column: payload</span>
+    .select(F.from_json("payload", order_schema).alias("o"))
+    .select("o.order_id", "o.customer.id", "o.customer.address.city",
+            F.expr("filter(o.items, i -&gt; i.qty &gt; 0)").alias("items"))
+    .select("*", F.expr("aggregate(items, 0D, (acc, i) -&gt; acc + i.qty * i.price)").alias("order_total")))
+
+lines = orders.select("order_id", F.inline("items"))          <span class="muted"># one row per item, struct fields as columns</span></code></pre>
+  </section>
+
   <section id="platform">
     <h2>Databricks specifics</h2>
     <div class="tbl"><table>
@@ -154,6 +271,26 @@
         <tr><td>Small files</td><td>Manual compaction</td><td>Optimized writes, auto-compaction, predictive optimization</td></tr>
         <tr><td>Layout</td><td>Partitioning, bucketing</td><td>Liquid clustering instead of partitioning + Z-ORDER</td></tr>
         <tr><td>Caching</td><td><code>cache()</code> / <code>persist()</code></td><td>Disk cache automatic; <code>cache()</code> unavailable on serverless</td></tr>
+      </tbody></table></div>
+  </section>
+
+  <section id="myths">
+    <h2>Common fixes that are wrong, or out of date</h2>
+    <p>Lists of "Spark issues and fixes" circulate widely, and interviewers like to probe the shortcuts. Each of these is a real lever, but not the answer as stated:</p>
+    <div class="tbl"><table>
+      <thead><tr><th>Popular claim</th><th>What's actually true</th></tr></thead>
+      <tbody>
+        <tr><td>"Large joins: use sort-merge join"</td><td>It's already the default for large equi-joins. The fixes are broadcasting the smaller side, filtering and pre-aggregating first, bucketing, and AQE</td></tr>
+        <tr><td>"Slow runtime: enable AQE"</td><td>AQE has been on by default since Spark 3.2. Check it isn't disabled, then find the actual slow stage</td></tr>
+        <tr><td>"Executor OOM: increase executor memory"</td><td>Last resort. First: more, smaller partitions; fix skew; fewer cores per executor; overhead for Python memory (<a href="production.html#s-oom">executor OOM</a>)</td></tr>
+        <tr><td>"Small lookup tables: broadcast variables"</td><td>In DataFrame code use a broadcast join (<code>F.broadcast(df)</code>). <code>sc.broadcast</code> is for RDD/UDF code and doesn't exist on serverless or Spark Connect</td></tr>
+        <tr><td>"Expensive sorting: use range partitioning"</td><td><code>orderBy</code> already range-partitions. Avoid the global sort: <code>sortWithinPartitions</code>, top-N with <code>limit</code> (<a href="#sorting">sorting</a>)</td></tr>
+        <tr><td>"Network overhead: reduce shuffle partitions"</td><td>Only when partitions are tiny. Too few partitions means spill and OOM. Size them to 100–200 MB, or let AQE coalesce</td></tr>
+        <tr><td>"Serialization overhead: use Kryo"</td><td>Helps RDD code. DataFrames use Tungsten binary rows; in PySpark the overhead is Python UDFs, fixed with built-ins or Arrow (<a href="#serialization">serialization</a>)</td></tr>
+        <tr><td>"Slow streaming: use watermarking"</td><td>A watermark bounds state and lets windows finalise; it doesn't make batches faster. Speed comes from the usual levers (<a href="../../streaming/operations/index.html#bottlenecks">streaming bottlenecks</a>)</td></tr>
+        <tr><td>"Slow filtering: use ZORDER" / "Slow MERGE: partition the table"</td><td>On Databricks today: liquid clustering, a pruning predicate in the MERGE condition, deletion vectors, and right-sized files. Partitioning only on low-cardinality columns</td></tr>
+        <tr><td>"Long lineage: cache()"</td><td><code>cache()</code> saves recomputation but doesn't shorten the plan; <code>checkpoint()</code> or writing a table does (<a href="#lineage">lineage</a>)</td></tr>
+        <tr><td>"Low parallelism: repartition()"</td><td>Right after a single-task read it spreads later stages, but the read stays slow; split the read itself (<a href="../reading/index.html">Module 5</a>)</td></tr>
       </tbody></table></div>
   </section>
 
@@ -203,6 +340,26 @@
     $("trapView").innerHTML=`<div class="counters">${t.stages.map(s=>`<span class="chip ${s[3]==="bad"?"bad":s[3]==="ok"?"ok":"blue"}">${s[0]} · ${s[1]} · <b>${s[2]}</b></span>`).join("")}</div><p class="note">${t.note}</p>`}
   function tabs(id,fn){const box=$(id);box.querySelectorAll("button").forEach(b=>b.addEventListener("click",()=>{box.querySelectorAll("button").forEach(x=>x.setAttribute("aria-selected",x===b));fn(b.dataset.k)}))}
   tabs("rcTabs",rc);tabs("trapTabs",trap);rc("rep");trap("c1");
+
+  /* lineage: plan size per iteration */
+  function ln(){const n=+$("lnIt").value,k=+$("lnCp").value,g=$("lnBars");g.innerHTML="";const base=6,per=3,sizes=[];
+    for(let i=1;i<=n;i++){const since=k?((i-1)%k)+1:i;sizes.push(base+per*since)}
+    const mx=base+per*60,W=800,X0=40,bw=W/n,top=14,H=140;
+    sizes.forEach((v,i)=>{const h=v/mx*H,cp=k&&(i+1)%k===0;el("rect",{class:cp?"bxo":"bxb",x:X0+i*bw+1,y:top+H-h,width:Math.max(1,bw-2),height:h,rx:2},g)});
+    el("text",{class:"tm",x:X0,y:176},g,"iteration 1");el("text",{class:"tm",x:X0+W,y:176,"text-anchor":"end"},g,"iteration "+n);
+    const last=sizes[sizes.length-1],cost=sizes.reduce((a,v)=>a+v*v,0),noCp=Array.from({length:n},(_,i)=>Math.pow(base+per*(i+1),2)).reduce((a,b)=>a+b,0);
+    $("lnOut").innerHTML=[[last,"operators in the plan at the last iteration"],[Math.max(...sizes),"largest plan Spark must analyse"],[k?Math.floor(n/k):0,"checkpoint jobs (each writes the data once)"],[(cost/noCp*100).toFixed(0)+"%","total planning effort vs never checkpointing"]].map(([v,l])=>`<div><b>${v}</b><span>${l}</span></div>`).join("")}
+  $("lnIt").addEventListener("input",ln);$("lnCp").addEventListener("change",ln);ln();
+  /* sorting */
+  const SORT={global:{c:[["Jobs","2 (sample + sort)","bad"],["Shuffles","1 (range)","bad"],["Order","total, across partitions","ok"]],n:"Spark first runs a job that samples amount to choose range boundaries, then shuffles all 1 TB into those ranges and sorts each. You get a total order, at the price of a full shuffle and sort."},
+    within:{c:[["Jobs","1","ok"],["Shuffles","0","ok"],["Order","within each partition only","blue"]],n:"Each partition is sorted where it is. No shuffle, no sampling. Enough before writing files (better compression and min/max stats) or for per-partition processing."},
+    topn:{c:[["Jobs","1","ok"],["Shuffles","0 (top rows per partition to the driver)","ok"],["Order","the top 100, exactly","ok"]],n:"Spark plans TakeOrderedAndProject: each task keeps only its own top 100, and the driver merges them. No full sort of 1 TB, so top-N queries are cheap. This only applies while the limit is small."}};
+  function sv(k){const t=SORT[k];$("sortView").innerHTML=`<div class="counters">${t.c.map(c=>`<span class="chip ${c[2]}">${c[0]}: <b>${c[1]}</b></span>`).join("")}</div><p class="note">${t.n}</p>`}
+  const BK={none:{c:[["Exchange on orders","yes","bad"],["Exchange on customers","yes","bad"],["Join","SortMergeJoin","blue"]],n:"Both sides are shuffled by customer_id on every query, unless one side is small enough to broadcast."},
+    same:{c:[["Exchange on orders","none","ok"],["Exchange on customers","none","ok"],["Join","SortMergeJoin, bucket i with bucket i","ok"]],n:"Both tables were hashed into 64 buckets by customer_id when written, so bucket 7 of orders only needs bucket 7 of customers. No shuffle at query time; with sortBy, the sort can be skipped too, but only when each bucket is a single file."},
+    diff:{c:[["Exchange on orders","maybe","blue"],["Exchange on customers","maybe","blue"],["Join","SortMergeJoin","blue"]],n:"Bucket counts differ, so buckets don't line up. Spark reshuffles one side, or, with spark.sql.bucketing.coalesceBucketsInJoin.enabled (off by default), treats pairs of 64 buckets as one of 32 when one count divides the other."}};
+  function bv(k){const t=BK[k];$("bkView").innerHTML=`<div class="counters">${t.c.map(c=>`<span class="chip ${c[2]}">${c[0]}: <b>${c[1]}</b></span>`).join("")}</div><p class="note">${t.n}</p>`}
+  tabs("sortTabs",sv);tabs("bkTabs",bv);sv("global");bv("none");
 })();
 </script>
 </body></html>
