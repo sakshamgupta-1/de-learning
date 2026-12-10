@@ -93,7 +93,7 @@
 
   <section id="kafka">
     <h2>Kafka (batch reads)</h2>
-    <p><code>spark.read.format("kafka")</code> with <code>startingOffsets</code> and <code>endingOffsets</code> reads a fixed offset range: by default <b>one task per topic partition</b>. A hot partition makes one long task; <code>minPartitions</code> splits large offset ranges across more tasks. Streaming reads follow the same mapping per micro-batch, covered in the Structured Streaming path.</p>
+    <p><code>spark.read.format("kafka")</code> with <code>startingOffsets</code> and <code>endingOffsets</code> reads a fixed offset range: by default <b>one task per topic partition</b>. A hot partition makes one long task; <code>minPartitions</code> splits large offset ranges across more tasks. Streaming reads follow the same mapping per micro-batch (<a href="../../streaming/sources-sinks/index.html#kafka">Streaming, sources &amp; sinks</a>).</p>
   </section>
 
   <section id="apis">
