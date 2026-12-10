@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Writing Data in Parallel</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<link rel="stylesheet" href="../../styles.css">
+</head><body>
+<header class="top"><div class="top-in">
+  <a class="brand" href="../../index.html"><i></i>DE Learning</a>
+  <nav class="mods" aria-label="Spark Core modules">
+    <a href="../../index.html">Hub</a>
+    <a href="../mapreduce/index.html">Background</a>
+    <a href="../architecture/index.html">1 · Architecture</a>
+    <a href="../data-abstractions/index.html">2 · RDD &amp; DataFrames</a>
+    <a href="../execution/index.html">3 · Execution</a>
+    <a href="../optimizer/index.html">4 · Optimizer &amp; AQE</a>
+    <a href="../reading/index.html">5 · Reading</a>
+    <a href="index.html" aria-current="page">6 · Writing</a>
+    <a href="../tuning/index.html">7 · Tuning</a>
+  </nav>
+</div></header>
+
+<main class="page"><div class="wrap">
+  <nav class="crumbs" aria-label="Breadcrumb"><a href="../../index.html">Hub</a><span class="sep">›</span><a href="../index.html">Spark Core</a><span class="sep">›</span><span aria-current="page">Writing data in parallel</span></nav>
+  <nav class="mtabs" aria-label="Module pages">
+    <a href="index.html" aria-current="page">Overview</a>
+    <a href="deep-dive.html">Deep dive</a>
+    <a href="examples.html">Examples</a>
+    <a href="production.html">Production issues</a>
+  </nav>
+  <p class="eyebrow">Spark Core · Module 6 of 7 · Overview</p>
+  <h1>Writing data in parallel</h1>
+  <p class="lede">The mirror of Module 5. Every task of the last stage writes its own output, so the shape of that stage decides how many files you get, how big they are, how long the slowest writer takes and how hard the target system is hit. Then the commit decides whether readers ever see half a write. A 10-minute refresher.</p>
+  <div class="toc">
+    <a href="#who-decides">Who decides</a><a href="#files">Files and partitionBy</a><a href="#overwrite">Overwrite modes</a><a href="#commit">Commit</a><a href="#targets">Databases, Kafka, APIs</a><a href="#facts">Key facts</a><a href="#say">Interview answers</a><a href="#check">Quick check</a><a href="#deeper">Go deeper</a>
+  </div>
+
+  <section id="who-decides">
+    <h2>Who decides how the write happens?</h2>
+    <p>A write is the last stage of a job. <b>Each task writes the rows it holds</b>: to files, it opens one file per output partition folder it has rows for; to a database, it opens one connection and inserts in batches; to Kafka or an API, it sends its rows. So the number and size of the last stage's partitions, and how rows are distributed between them, decide everything about the output. You control them with <code>repartition</code>, <code>coalesce</code>, <code>maxRecordsPerFile</code>, AQE, or a table property like Delta's optimized writes.</p>
+  </section>
+
+  <section id="files">
+    <h2>Files and <code>partitionBy</code></h2>
+    <p>With <code>partitionBy("country")</code>, every task that holds rows for a country writes a file into that country's folder. Writing as-is from 200 tasks into 50 countries can create 10,000 small files. Repartitioning by the column fixes the count but sends all of a big country's rows through one task. Compare the options:</p>
+    <div class="calc">
+      <div class="fields">
+        <label for="wfT">Tasks in the last stage<input id="wfT" type="number" min="1" value="200"></label>
+        <label for="wfV">Distinct partition values<input id="wfV" type="number" min="1" value="50"></label>
+        <label for="wfS">Data written (GB)<input id="wfS" type="number" min="1" value="100"></label>
+        <label for="wfP">Largest value's share (%)<input id="wfP" type="number" min="1" max="100" value="30"></label>
+        <label for="wfF">Target file size (MB)<input id="wfF" type="number" min="16" value="512"></label>
+      </div>
+    </div>
+    <div class="seg" role="tablist" aria-label="Write strategy" id="wfTabs">
+      <button role="tab" aria-selected="true" data-k="asis">As is</button>
+      <button role="tab" aria-selected="false" data-k="col">repartition("country")</button>
+      <button role="tab" aria-selected="false" data-k="mrpf">+ maxRecordsPerFile</button>
+      <button role="tab" aria-selected="false" data-k="opt">Optimized write (Delta)</button>
+    </div>
+  </section>
+</div>
+
+<div class="wide"><div class="fig">
+<svg viewBox="0 0 860 314" role="img" aria-labelledby="wfTt">
+  <title id="wfTt">Grid of write tasks against partition folders; each filled cell is a file written by that task into that folder</title>
+  <text class="th" x="20" y="22">Tasks ↓ × partition folders → (first 12 of each, the largest value first)</text>
+  <g id="wfGrid"></g>
+</svg>
+</div></div>
+
+<div class="wrap">
+  <div class="out" id="wfOut" aria-live="polite"></div>
+  <p class="note" id="wfNote" aria-live="polite"></p>
+  <ul>
+    <li><b>Aim for files of roughly 128 MB to 1 GB.</b> Smaller means slow listing and reads (<a href="../tuning/production.html#s-small">small files</a>); much larger means less read parallelism and slow rewrites.</li>
+    <li><b>Partition only on low-cardinality columns</b> (date, region), with each partition holding at least a few files' worth of data. A <code>partitionBy("customer_id")</code> creates a folder per customer.</li>
+    <li><b><code>coalesce(n)</code> before a write</b> shrinks the whole last stage, including any heavy work in it; <code>repartition(n)</code> adds a shuffle but keeps that work parallel (<a href="../tuning/deep-dive.html#coalesce-trap">the coalesce(1) trap</a>).</li>
+  </ul>
+
+  <section id="overwrite">
+    <h2>Overwrite modes</h2>
+    <div class="tbl"><table>
+      <thead><tr><th>Mode</th><th>What it replaces</th><th>Risk</th></tr></thead>
+      <tbody>
+        <tr><td><code>mode("overwrite")</code>, static (default)</td><td>The <b>whole</b> target: every partition folder, not just those in your data</td><td>Re-running one day's job wipes all other days</td></tr>
+        <tr><td><code>partitionOverwriteMode=dynamic</code></td><td>Only the partitions present in the DataFrame</td><td>A day with no rows in this run isn't cleared</td></tr>
+        <tr><td>Delta <code>replaceWhere</code></td><td>Exactly the rows matching a predicate, atomically; Delta checks the new rows match it</td><td>The predicate must match what you intend to replace</td></tr>
+        <tr><td>MERGE</td><td>Matching rows, by key</td><td>Slower; needs a key and dedup within the batch</td></tr>
+      </tbody></table></div>
+<pre><code>(daily.write.format("delta").mode("overwrite")
+      .option("replaceWhere", "order_date = '2026-12-09'")    <span class="muted"># rerunnable: replaces exactly that day</span>
+      .saveAsTable("silver.orders"))</code></pre>
+  </section>
+
+  <section id="commit">
+    <h2>The commit: when readers see the data</h2>
+    <p>Tasks write their files first; the job then <b>commits</b>, making them visible. If the job dies halfway, or a task is retried or speculated, the commit protocol decides what readers see.</p>
+    <ul>
+      <li><b>Plain files on object storage</b> (Parquet, CSV): Hadoop's committer "renames" task output into place. On S3 a rename is a copy plus delete: slow for many files, and readers can see partial output mid-commit or after a failure. Use the S3A committers on Hadoop 3, or a table format.</li>
+      <li><b>Delta and Iceberg</b>: data files are written first, then a single commit to the transaction log makes them visible <b>atomically</b>. Files from failed or speculative tasks are never referenced and get cleaned up by VACUUM.</li>
+      <li><b>Databases, Kafka, APIs</b>: each task commits on its own. There's no job-level atomicity, so a retried task can write its rows twice.</li>
+    </ul>
+  </section>
+
+  <section id="targets">
+    <h2>Databases, Kafka and APIs</h2>
+    <div class="tbl"><table>
+      <thead><tr><th>Target</th><th>Parallelism</th><th>Watch for</th></tr></thead>
+      <tbody>
+        <tr><td><b>JDBC</b></td><td>One connection per task; <code>numPartitions</code> caps it (Spark coalesces to that number); <code>batchsize</code> rows per insert batch (default 1,000)</td><td><code>mode("overwrite")</code> drops and recreates the table (indexes, grants gone) unless <code>truncate=true</code>; no upsert: load a staging table, then MERGE in the database; retries duplicate rows</td></tr>
+        <tr><td><b>Kafka</b></td><td>Every task produces; the message <code>key</code> decides the Kafka partition</td><td>At-least-once: give each message a stable id so consumers can dedupe</td></tr>
+        <tr><td><b>REST API</b></td><td>Fan out with <code>mapInPandas</code>, as for reads; partitions = concurrent callers</td><td>Rate limits; POSTs aren't idempotent, so send an idempotency key; write results (status per row) back to a table</td></tr>
+      </tbody></table></div>
+  </section>
+
+  <section id="facts">
+    <h2>Key facts</h2>
+    <div class="tbl"><table>
+      <thead><tr><th>Setting or fact</th><th class="num">Default</th></tr></thead>
+      <tbody>
+        <tr><td>Files per task</td><td class="num">1 per partition folder it has rows for</td></tr>
+        <tr><td><code>spark.sql.files.maxRecordsPerFile</code></td><td class="num">0 (no limit)</td></tr>
+        <tr><td><code>spark.sql.sources.partitionOverwriteMode</code></td><td class="num">static</td></tr>
+        <tr><td>Parquet compression / row group size</td><td class="num">snappy / 128 MB</td></tr>
+        <tr><td>JDBC <code>batchsize</code></td><td class="num">1,000 rows</td></tr>
+        <tr><td>JDBC <code>isolationLevel</code></td><td class="num">READ_UNCOMMITTED</td></tr>
+        <tr><td>JDBC <code>mode("overwrite")</code> without <code>truncate</code></td><td class="num">drops the table</td></tr>
+        <tr><td>Delta writes</td><td class="num">atomic per commit</td></tr>
+        <tr><td>Kafka sink</td><td class="num">at-least-once</td></tr>
+      </tbody></table></div>
+  </section>
+
+  <section id="say">
+    <h2>Say it in an interview</h2>
+    <div class="callout say"><div class="lbl">Files</div>"Every task in the last stage writes its own files, one per partition folder it touches. So I control the output by shaping that stage: repartition by the partition column to avoid tasks × folders small files, cap file size with maxRecordsPerFile or let Delta's optimized writes bin the data, and only partition by low-cardinality columns."</div>
+    <div class="callout say"><div class="lbl">Overwrites</div>"A static overwrite with partitionBy replaces the whole table, which is a classic way to lose history. For reruns I use dynamic partition overwrite, or on Delta replaceWhere, which replaces exactly the slice I name, atomically, and checks the data matches."</div>
+    <div class="callout say"><div class="lbl">External targets</div>"File writes to Delta are atomic through the transaction log, but JDBC, Kafka and API writes commit per task, so retries duplicate. I write JDBC into a staging table and MERGE, cap connections with numPartitions, and give Kafka messages and API calls stable ids so the receiver can dedupe."</div>
+  </section>
+
+  <section id="check">
+    <h2>Quick check</h2>
+    <div class="qa">
+      <details><summary>A daily job writes 300 tasks into 30 date folders and produces 9,000 files. Why, and what's the fix?</summary><div>Every task has rows for every date, so each writes a file into each folder: 300 × 30. Repartition by the date column before writing (one task per date), add <code>maxRecordsPerFile</code> if some dates are big, or use optimized writes on Delta.</div></details>
+      <details><summary>You re-ran yesterday's load with <code>mode("overwrite").partitionBy("dt")</code>. What happened to the other days?</summary><div>With the default static mode, they're gone: the whole path was overwritten. Use <code>partitionOverwriteMode=dynamic</code> or Delta's <code>replaceWhere</code>, and restore the rest from table history or backups.</div></details>
+      <details><summary>After <code>repartition("country")</code>, one write task runs for 40 minutes. Why?</summary><div>One country holds most of the rows, and hash partitioning sends all of a value to one task. Add a salt or a second column to the repartition (<code>repartition("country", "bucket")</code>), cap files with <code>maxRecordsPerFile</code>, or let optimized writes split it.</div></details>
+      <details><summary>Why does a JDBC write sometimes leave duplicate rows after a successful job?</summary><div>A task failed after inserting some batches, and its retry inserted them again; each task commits on its own. Write to a staging table and MERGE (or delete-and-insert by batch id) in one database transaction.</div></details>
+      <details><summary>Readers saw half of a Parquet write on S3. How do you prevent it?</summary><div>Plain file writes aren't atomic on object storage. Write through a table format (Delta, Iceberg), whose single log commit makes all files visible at once, or use the S3A committers and have readers wait for the <code>_SUCCESS</code> marker.</div></details>
+    </div>
+  </section>
+
+  <section id="deeper">
+    <h2>Go deeper</h2>
+    <div class="paths">
+      <a class="mod" href="deep-dive.html"><span class="n">Deep dive</span><b>How writes really happen</b><p>Write tasks and file writers, file sizing levers, overwrite semantics in detail, commit protocols on HDFS, S3 and Delta, Parquet layout, JDBC write internals, and Kafka and API sinks.</p></a>
+      <a class="mod" href="examples.html"><span class="n">Examples</span><b>Writing well in code</b><p>Right-sized partitioned writes, reruns with replaceWhere and dynamic overwrite, a staging-table JDBC upsert, idempotent Delta writes, Kafka writes with stable ids, and API pushes with idempotency keys.</p></a>
+      <a class="mod" href="production.html"><span class="n">Production issues</span><b>When the write goes wrong</b><p>File explosions, skewed writers, overwrites that wiped history, slow or overloaded JDBC writes, dropped database tables, duplicates after retries, and slow or partial commits.</p></a>
+    </div>
+  </section>
+
+  <section>
+    <h2>Mark this module's topics</h2>
+    <div class="tgroup" id="mine"></div>
+  </section>
+
+  <nav class="next">
+    <a href="../reading/index.html"><span>Previous · Module 5</span><b>Reading data in parallel</b></a>
+    <a href="../tuning/index.html"><span>Next · Module 7</span><b>Performance tuning &amp; debugging</b></a>
+  </nav>
+</div></main>
+<script>
+(function(){
+const $=id=>document.getElementById(id),NS="http://www.w3.org/2000/svg";
+function el(tag,a,p,txt){const e=document.createElementNS(NS,tag);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;p.appendChild(e);return e}
+const fn=n=>Math.round(n).toLocaleString("en-US"),fs=mb=>mb>=1024?(mb/1024).toFixed(1)+" GB":mb>=1?Math.round(mb)+" MB":Math.max(1,Math.round(mb*1024))+" KB";
+let mode="asis";
+function calc(){const v=id=>Math.max(0,+$(id).value||0);
+  const T=Math.max(1,v("wfT")),V=Math.max(1,v("wfV")),S=v("wfS")*1024,p=Math.min(100,Math.max(1,v("wfP")))/100,F=Math.max(16,v("wfF"));
+  const hot=S*p,rest=V>1?S*(1-p)/(V-1):0;
+  let files,largestTask,largestFile,cells,note,hotTasks=1;
+  if(mode==="asis"){files=T*V;largestTask=S/T;largestFile=hot/T;
+    note="Rows of every value are spread over all "+fn(T)+" tasks, so each task writes one file into each of the "+fn(V)+" folders. Tasks are balanced, but files are tiny and numerous.";}
+  else if(mode==="col"){files=V;largestTask=hot;largestFile=hot;
+    note="Hash partitioning sends all rows of a value to one task: one file per folder. But the largest value ("+Math.round(p*100)+"% of the data) is written by a single task, and its file is huge. (Several small values can also share a task.)";}
+  else if(mode==="mrpf"){files=Math.ceil(hot/F)+(V-1)*Math.max(1,Math.ceil(rest/F));largestTask=hot;largestFile=Math.min(hot,F);
+    note="maxRecordsPerFile caps each file (set it to rows ≈ target size ÷ row size), so the big value becomes several right-sized files. They're still written one after another by the same task, so the stage is still as slow as the hot value.";}
+  else{hotTasks=Math.max(1,Math.ceil(hot/F));files=hotTasks+(V-1)*Math.max(1,Math.ceil(rest/F));largestTask=Math.min(hot,F);largestFile=Math.min(hot,F);
+    note="Delta's optimized write adds a shuffle that groups rows by partition value and bins them into files near the target size, splitting a big value across several tasks. Few files, right-sized, and no single straggler. The cost is that extra shuffle.";}
+  $("wfOut").innerHTML=[[fn(files),"files written"],[fs(S/files),"average file size"],[fs(largestFile),"largest file"],[fs(largestTask),"written by the busiest task"]].map(([a,b],i)=>`<div><b${(i===1&&S/files<64)||(i===3&&largestTask>3*S/T)?' style="color:var(--bad)"':''}>${a}</b><span>${b}</span></div>`).join("");
+  $("wfNote").textContent=note;
+  /* grid: 12 tasks x 12 folders */
+  const g=$("wfGrid");g.innerHTML="";const R=Math.min(12,T),C=Math.min(12,V),X0=150,Y0=54,cw=54,ch=19;
+  for(let c=0;c<C;c++)el("text",{class:"tm",x:X0+c*cw+cw/2,y:Y0-4,"text-anchor":"middle"},g,c===0?"big":"v"+(c+1));
+  for(let r=0;r<R;r++){el("text",{class:"tm",x:X0-10,y:Y0+r*ch+14,"text-anchor":"end"},g,"task "+(r+1));
+    for(let c=0;c<C;c++){let on,bad=false;
+      if(mode==="asis")on=true;
+      else if(mode==="col"||mode==="mrpf"){on=(c%R)===r;bad=c===0&&on}
+      else{on=c===0?r<Math.min(R,hotTasks):((c+Math.min(R,hotTasks)-1)%R)===r}
+      el("rect",{class:on?(bad?"bxr":"bxb"):"bx2",x:X0+c*cw+2,y:Y0+r*ch+2,width:cw-4,height:ch-4,rx:2},g);
+      if(on&&mode==="mrpf"&&c===0)el("text",{class:"tm",x:X0+c*cw+cw/2,y:Y0+r*ch+14,"text-anchor":"middle"},g,"×"+Math.max(1,Math.ceil(hot/F)))}}
+  el("text",{class:"tm",x:X0,y:Y0+R*ch+20},g,"Filled cell = a file. Red = the straggler task.")}
+document.querySelectorAll("#wfTabs button").forEach(b=>b.addEventListener("click",()=>{document.querySelectorAll("#wfTabs button").forEach(x=>x.setAttribute("aria-selected",x===b));mode=b.dataset.k;calc()}));
+["wfT","wfV","wfS","wfP","wfF"].forEach(id=>$(id).addEventListener("input",calc));calc();
+})();
+</script>
+<script>
+(function(){
+  const KEY="de-learning-done-v2",items=[[34, "Controlling output files: count, size and partitionBy"], [35, "Skewed writes and hot partition values"], [36, "Write commit protocols: committers, object storage and Delta atomicity"], [37, "Parallel JDBC writes: batchsize, connections and upserts"], [38, "Idempotent writes to external systems (JDBC, Kafka, APIs)"]];
+  let done={};try{done=JSON.parse(localStorage.getItem(KEY)||"{}")||{}}catch(e){}
+  const box=document.getElementById("mine");
+  items.forEach(([i,t])=>{const id="spark"+i,row=document.createElement("div");row.className="topic"+(done[id]?" done":"");
+    row.innerHTML=`<input type="checkbox" id="m-${id}" ${done[id]?"checked":""}><span class="num">✓</span><label class="ttl" for="m-${id}">${t}</label>`;
+    row.querySelector("input").addEventListener("change",e=>{if(e.target.checked)done[id]=true;else delete done[id];row.classList.toggle("done",e.target.checked);try{localStorage.setItem(KEY,JSON.stringify(done))}catch(_){}});
+    box.appendChild(row)});
+})();
+</script>
+</body></html>

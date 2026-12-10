@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Writing Data in Parallel: Production Issues</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<link rel="stylesheet" href="../../styles.css">
+</head><body>
+<header class="top"><div class="top-in">
+  <a class="brand" href="../../index.html"><i></i>DE Learning</a>
+  <nav class="mods" aria-label="Spark Core modules">
+    <a href="../../index.html">Hub</a>
+    <a href="../mapreduce/index.html">Background</a>
+    <a href="../architecture/index.html">1 · Architecture</a>
+    <a href="../data-abstractions/index.html">2 · RDD &amp; DataFrames</a>
+    <a href="../execution/index.html">3 · Execution</a>
+    <a href="../optimizer/index.html">4 · Optimizer &amp; AQE</a>
+    <a href="../reading/index.html">5 · Reading</a>
+    <a href="index.html" aria-current="page">6 · Writing</a>
+    <a href="../tuning/index.html">7 · Tuning</a>
+  </nav>
+</div></header>
+
+<main class="page"><div class="wrap">
+  <nav class="crumbs" aria-label="Breadcrumb"><a href="../../index.html">Hub</a><span class="sep">›</span><a href="../index.html">Spark Core</a><span class="sep">›</span><a href="index.html">Writing data in parallel</a><span class="sep">›</span><span aria-current="page">Production issues</span></nav>
+  <nav class="mtabs" aria-label="Module pages">
+    <a href="index.html">Overview</a>
+    <a href="deep-dive.html">Deep dive</a>
+    <a href="examples.html">Examples</a>
+    <a href="production.html" aria-current="page">Production issues</a>
+  </nav>
+  <p class="eyebrow">Spark Core · Module 6 of 7 · Production issues</p>
+  <h1>When the write goes wrong</h1>
+  <p class="lede">Eight ways the last stage of a job hurts: file explosions, straggling writers, overwrites that wipe history, overloaded or dropped database tables, duplicates after retries, and slow or partial commits. Each follows symptom → why → confirm → fix → prevent → interview answer.</p>
+  <div class="toc">
+    <a href="#file-explosion">File explosion</a><a href="#skewed-write">One writer takes forever</a><a href="#overwrite-wipe">Overwrite wiped history</a><a href="#jdbc-slow">Slow JDBC write</a><a href="#jdbc-dropped">Database table dropped</a><a href="#retry-dupes">Duplicates after retries</a><a href="#slow-commit">Slow job commit</a><a href="#partial-output">Readers see partial output</a>
+  </div>
+
+  <section id="file-explosion">
+    <h2>A file explosion</h2>
+    <div class="issue">
+      <h3>Symptom</h3><p>A partitioned write produces tens of thousands of KB-sized files; the next job's read and every OPTIMIZE get slower.</p>
+      <h3>Why it happens</h3><p>Each task writes a file into every partition folder it has rows for: tasks × partition values. High-cardinality partition columns make it worse.</p>
+      <h3>How to confirm</h3><ol><li>Files per folder ≈ number of tasks in the write stage; average file size in KB.</li></ol>
+      <h3>Fix</h3><ul><li>Repartition by the partition column (salted for big values) before writing; optimized writes on Delta; compact existing data with OPTIMIZE.</li><li>Partition by a coarser column (month instead of day, region instead of customer), or use liquid clustering.</li></ul>
+      <h3>Prevent</h3><ul><li>Set write-time file sizing on every table; alert on average file size.</li></ul>
+      <div class="callout say"><div class="lbl">Say it in an interview</div>"Files are tasks times partition values, so I shape the last stage: repartition by the partition column, salted for hot values, or optimized writes on Delta, and I never partition on high-cardinality columns."</div>
+    </div>
+  </section>
+
+  <section id="skewed-write">
+    <h2>One writer takes forever</h2>
+    <div class="issue">
+      <h3>Symptom</h3><p>The write stage has one task running long after the rest, often after a <code>repartition("col")</code> added to fix small files.</p>
+      <h3>Why it happens</h3><p>Hash partitioning by the column puts all rows of the biggest value in one task.</p>
+      <h3>How to confirm</h3><ol><li>Task output size: max far above median; row counts per partition value show one dominant value.</li></ol>
+      <h3>Fix</h3><ul><li>Add a salt to the repartition (<code>repartition("country", salt)</code>), or use optimized writes / <code>REBALANCE</code> so AQE splits the big partition.</li></ul>
+      <h3>Prevent</h3><ul><li>Profile partition-value sizes when designing the layout; prefer clustering over partitioning when values are uneven.</li></ul>
+      <div class="callout say"><div class="lbl">Say it in an interview</div>"Repartitioning by the partition column fixes file counts but sends a hot value to one task. I salt the repartition so each value gets a bounded number of writers, or let optimized writes or REBALANCE split it."</div>
+    </div>
+  </section>
+
+  <section id="overwrite-wipe">
+    <h2>An overwrite wiped history</h2>
+    <div class="issue">
+      <h3>Symptom</h3><p>After rerunning one day's load, the table contains only that day.</p>
+      <h3>Why it happens</h3><p>Static overwrite mode (the default) replaces the whole path, not just the partitions in the DataFrame.</p>
+      <h3>How to confirm</h3><ol><li>Table history shows an overwrite; <code>partitionOverwriteMode</code> wasn't set.</li></ol>
+      <h3>Fix</h3><ul><li>On Delta: <code>RESTORE TABLE … TO VERSION AS OF</code> the version before. On plain files: restore from backups or object versioning.</li><li>Switch reruns to dynamic overwrite or <code>replaceWhere</code>.</li></ul>
+      <h3>Prevent</h3><ul><li>Make every load rerunnable by design (<code>replaceWhere</code> on its slice, or MERGE); guard against empty inputs; restrict who can overwrite production tables.</li></ul>
+      <div class="callout say"><div class="lbl">Say it in an interview</div>"Default static overwrite replaces the whole table, so I make loads rerunnable with replaceWhere or dynamic overwrite, and on Delta I can RESTORE a bad overwrite from history."</div>
+    </div>
+  </section>
+
+  <section id="jdbc-slow">
+    <h2>A slow or overloaded JDBC write</h2>
+    <div class="issue">
+      <h3>Symptom</h3><p>Writing a few million rows to a database takes hours, or the DBA reports lock waits and saturated connections.</p>
+      <h3>Why it happens</h3><p>Row-by-row inserts with small batches, a driver that doesn't really batch, indexes and triggers on the target, or too many concurrent connections fighting over the same table.</p>
+      <h3>How to confirm</h3><ol><li>Database session and wait statistics during the write; rows per second per task.</li></ol>
+      <h3>Fix</h3><ul><li>Raise <code>batchsize</code>; enable driver bulk batching; cap <code>numPartitions</code>; load into an unindexed staging table and MERGE; for big volumes, write files and use the database's bulk loader.</li></ul>
+      <h3>Prevent</h3><ul><li>Agree a connection and load-window budget with the database owner; keep large loads off JDBC.</li></ul>
+      <div class="callout say"><div class="lbl">Say it in an interview</div>"JDBC writes are row batches over a limited number of connections, so I raise batchsize, cap numPartitions to what the database can take, load a staging table and MERGE, and use the native bulk loader for large volumes."</div>
+    </div>
+  </section>
+
+  <section id="jdbc-dropped">
+    <h2>A database table was dropped and recreated</h2>
+    <div class="issue">
+      <h3>Symptom</h3><p>After a Spark job "overwrote" a database table, applications fail: indexes, constraints, grants and column types are gone.</p>
+      <h3>Why it happens</h3><p><code>mode("overwrite")</code> on JDBC drops the table and recreates it from the DataFrame schema unless <code>truncate=true</code>.</p>
+      <h3>How to confirm</h3><ol><li>The database's DDL log shows DROP and CREATE from Spark's user.</li></ol>
+      <h3>Fix</h3><ul><li>Recreate the table from its DDL; reload. Use <code>truncate=true</code>, or load a new table and swap.</li></ul>
+      <h3>Prevent</h3><ul><li>Spark's database user without DROP privilege on application tables; a shared write helper that never overwrites without truncate.</li></ul>
+      <div class="callout say"><div class="lbl">Say it in an interview</div>"A JDBC overwrite drops and recreates the table by default, losing indexes and grants. I use truncate, or load a fresh table and swap, and give Spark a database user that can't drop tables."</div>
+    </div>
+  </section>
+
+  <section id="retry-dupes">
+    <h2>Duplicates after retries</h2>
+    <div class="issue">
+      <h3>Symptom</h3><p>Rows appear twice in a database, Kafka topic or external system, though the job succeeded.</p>
+      <h3>Why it happens</h3><p>These targets commit per task. A task that failed after writing some rows, or a speculative copy, writes them again on retry.</p>
+      <h3>How to confirm</h3><ol><li>Duplicates cluster by task or batch; the Spark UI shows failed or speculative attempts in the write stage.</li></ol>
+      <h3>Fix</h3><ul><li>Staging table + MERGE for databases; stable message ids for Kafka; idempotency keys for APIs; dedupe the existing duplicates.</li><li>Turn speculation off for jobs writing to external systems.</li></ul>
+      <h3>Prevent</h3><ul><li>Design every external write to be safe to repeat.</li></ul>
+      <div class="callout say"><div class="lbl">Say it in an interview</div>"Writes outside the lakehouse commit per task, so retries duplicate. I make them idempotent: staging plus MERGE for databases, stable ids for Kafka, idempotency keys for APIs, and no speculation."</div>
+    </div>
+  </section>
+
+  <section id="slow-commit">
+    <h2>A slow job commit</h2>
+    <div class="issue">
+      <h3>Symptom</h3><p>All tasks finished, but the job sits for many minutes before completing; the driver is busy and nothing shows in the stage.</p>
+      <h3>Why it happens</h3><p>The job commit renames every file. On S3 with the classic committer, each rename is a copy and delete, done largely from the driver.</p>
+      <h3>How to confirm</h3><ol><li>Driver logs show the committer renaming files; time between the last task and job completion grows with file count.</li></ol>
+      <h3>Fix</h3><ul><li>Write fewer, larger files; use the S3A committers, or write to Delta or Iceberg, whose commit is one log entry.</li></ul>
+      <h3>Prevent</h3><ul><li>Table formats for everything on object storage.</li></ul>
+      <div class="callout say"><div class="lbl">Say it in an interview</div>"A long pause after the last task is the job commit renaming files, which is slow on S3. Fewer files and a proper committer help, but writing Delta or Iceberg makes the commit a single log entry."</div>
+    </div>
+  </section>
+
+  <section id="partial-output">
+    <h2>Readers see partial output</h2>
+    <div class="issue">
+      <h3>Symptom</h3><p>A downstream job or BI query reads a half-written folder and reports low numbers, or fails on a missing file.</p>
+      <h3>Why it happens</h3><p>Plain file writes aren't atomic on object storage; readers list the folder while files are still arriving or after a failed job left some behind.</p>
+      <h3>How to confirm</h3><ol><li>The reader ran during the write; the folder lacks <code>_SUCCESS</code>, or contains files from a failed attempt.</li></ol>
+      <h3>Fix</h3><ul><li>Move the dataset to Delta or Iceberg; until then, write to a temporary path and swap, and make readers wait for <code>_SUCCESS</code>.</li></ul>
+      <h3>Prevent</h3><ul><li>Never share plain Parquet folders between live writers and readers.</li></ul>
+      <div class="callout say"><div class="lbl">Say it in an interview</div>"Plain file writes have no atomic commit on object storage, so readers can see half a write. Table formats solve it: readers only see files referenced by a committed version."</div>
+    </div>
+  </section>
+
+  <nav class="next">
+    <a href="examples.html"><span>Back</span><b>Examples</b></a>
+    <a href="index.html"><span>Module 6</span><b>Overview</b></a>
+  </nav>
+</div></main>
+</body></html>

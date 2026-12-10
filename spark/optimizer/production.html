@@ -14,8 +14,9 @@
     <a href="../data-abstractions/index.html">2 · RDD &amp; DataFrames</a>
     <a href="../execution/index.html">3 · Execution</a>
     <a href="index.html" aria-current="page">4 · Optimizer &amp; AQE</a>
-    <a href="../reading/index.html">5 · Reading data</a>
-    <a href="../tuning/index.html">6 · Tuning &amp; debug</a>
+    <a href="../reading/index.html">5 · Reading</a>
+    <a href="../writing/index.html">6 · Writing</a>
+    <a href="../tuning/index.html">7 · Tuning</a>
   </nav>
 </div></header>
 
@@ -144,7 +145,7 @@
       <ul>
         <li>Confirm <code>spark.sql.adaptive.enabled=true</code> and look for <code>AdaptiveSparkPlan</code> in the plan.</li>
         <li>Tune the advisory partition size and skew thresholds for your data.</li>
-        <li>For skewed aggregations: salting or a two-step aggregation (<a href="../tuning/production.html#s-skew">Module 6 · Data skew</a>).</li>
+        <li>For skewed aggregations: salting or a two-step aggregation (<a href="../tuning/production.html#s-skew">Module 7 · Data skew</a>).</li>
       </ul>
       <div class="callout say"><div class="lbl">Say it in an interview</div>"AQE only acts at shuffle boundaries, and its skew handling covers sort-merge joins. If it isn't helping, I check it's enabled, check the skew thresholds, and handle aggregation skew myself with salting."</div>
     </div>

@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Writing Data in Parallel: Examples</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<link rel="stylesheet" href="../../styles.css">
+</head><body>
+<header class="top"><div class="top-in">
+  <a class="brand" href="../../index.html"><i></i>DE Learning</a>
+  <nav class="mods" aria-label="Spark Core modules">
+    <a href="../../index.html">Hub</a>
+    <a href="../mapreduce/index.html">Background</a>
+    <a href="../architecture/index.html">1 · Architecture</a>
+    <a href="../data-abstractions/index.html">2 · RDD &amp; DataFrames</a>
+    <a href="../execution/index.html">3 · Execution</a>
+    <a href="../optimizer/index.html">4 · Optimizer &amp; AQE</a>
+    <a href="../reading/index.html">5 · Reading</a>
+    <a href="index.html" aria-current="page">6 · Writing</a>
+    <a href="../tuning/index.html">7 · Tuning</a>
+  </nav>
+</div></header>
+
+<main class="page"><div class="wrap">
+  <nav class="crumbs" aria-label="Breadcrumb"><a href="../../index.html">Hub</a><span class="sep">›</span><a href="../index.html">Spark Core</a><span class="sep">›</span><a href="index.html">Writing data in parallel</a><span class="sep">›</span><span aria-current="page">Examples</span></nav>
+  <nav class="mtabs" aria-label="Module pages">
+    <a href="index.html">Overview</a>
+    <a href="deep-dive.html">Deep dive</a>
+    <a href="examples.html" aria-current="page">Examples</a>
+    <a href="production.html">Production issues</a>
+  </nav>
+  <p class="eyebrow">Spark Core · Module 6 of 7 · Examples</p>
+  <h1>Writing well in code</h1>
+  <p class="lede">Patterns for each target: right-sized partitioned files, safe reruns, JDBC upserts through a staging table, idempotent Delta writes, Kafka messages consumers can dedupe, and API pushes with idempotency keys. Names and URLs are examples.</p>
+  <div class="toc">
+    <a href="#sized-files">Right-sized files</a><a href="#reruns">Safe reruns</a><a href="#jdbc-upsert">JDBC upsert</a><a href="#idempotent">Idempotent Delta</a><a href="#kafka-write">Kafka</a><a href="#api-push">API pushes</a>
+  </div>
+
+  <section id="sized-files">
+    <h2>Right-sized partitioned files</h2>
+<pre><code>from pyspark.sql import functions as F
+
+TARGET_ROWS = 2_000_000             <span class="muted"># about 256 MB at ~130 bytes per row; measure yours</span>
+(events
+   .repartition("event_date", (F.rand() * 8).cast("int"))   <span class="muted"># ≤ 8 writers per date: spreads hot dates, bounds files</span>
+   .sortWithinPartitions("event_date", "customer_id")       <span class="muted"># better stats and compression</span>
+   .write.mode("append")
+   .option("maxRecordsPerFile", TARGET_ROWS)
+   .partitionBy("event_date")
+   .parquet("s3://lake/silver/events/"))</code></pre>
+    <p>On Delta, let the table handle it instead:</p>
+<pre><code>ALTER TABLE silver.events SET TBLPROPERTIES (
+  'delta.autoOptimize.optimizeWrite' = 'true',   -- bin rows into right-sized files at write time
+  'delta.autoOptimize.autoCompact'   = 'true');  -- compact small files after writes</code></pre>
+  </section>
+
+  <section id="reruns">
+    <h2>Safe reruns</h2>
+<pre><code><span class="muted"># files: replace only the dates present in this run's data</span>
+(daily.write.mode("overwrite")
+      .option("partitionOverwriteMode", "dynamic")
+      .partitionBy("order_date").parquet("s3://lake/silver/orders/"))
+
+<span class="muted"># Delta: replace exactly one slice, atomically; fails if a row falls outside it</span>
+(daily.write.format("delta").mode("overwrite")
+      .option("replaceWhere", "order_date = '2026-12-09' AND region = 'EU'")
+      .saveAsTable("silver.orders"))
+
+<span class="muted"># guard against wiping a slice with an empty input</span>
+if daily.limit(1).count() == 0:
+    raise ValueError("No rows for 2026-12-09: refusing to overwrite")</code></pre>
+  </section>
+
+  <section id="jdbc-upsert">
+    <h2>JDBC upsert through a staging table</h2>
+<pre><code>batch_id = run_id                                  <span class="muted"># unique per pipeline run</span>
+(changes.withColumn("batch_id", F.lit(batch_id))
+    .write.format("jdbc")
+    .option("url", url).option("dbtable", "stage.customers_changes")
+    .option("user", user).option("password", password)
+    .option("numPartitions", 8)                    <span class="muted"># ≤ 8 connections</span>
+    .option("batchsize", 10_000)
+    .mode("append").save())
+
+<span class="muted"># then, in one database transaction (run with your DB client, or a SQL task):</span>
+MERGE_SQL = f"""
+MERGE INTO app.customers t
+USING (SELECT * FROM stage.customers_changes WHERE batch_id = '{batch_id}') s
+ON t.customer_id = s.customer_id
+WHEN MATCHED AND s.updated_at &gt; t.updated_at THEN UPDATE SET name = s.name, tier = s.tier, updated_at = s.updated_at
+WHEN NOT MATCHED THEN INSERT (customer_id, name, tier, updated_at) VALUES (s.customer_id, s.name, s.tier, s.updated_at);
+DELETE FROM stage.customers_changes WHERE batch_id = '{batch_id}';"""</code></pre>
+    <ul>
+      <li>A retried Spark task may append duplicate staging rows; the MERGE is unaffected if you dedupe by key in the <code>USING</code> subquery (or keep the latest per key).</li>
+      <li>Full reload instead? Write to <code>app.customers_new</code>, then swap names in one transaction, so readers never see a half-loaded table. Never <code>mode("overwrite")</code> without <code>truncate=true</code> on a table with indexes or grants.</li>
+    </ul>
+  </section>
+
+  <section id="idempotent">
+    <h2>Idempotent Delta writes from a batch job</h2>
+<pre><code>(df.write.format("delta").mode("append")
+   .option("txnAppId", "orders_loader")          <span class="muted"># stable per pipeline</span>
+   .option("txnVersion", run_number)              <span class="muted"># increases every run</span>
+   .saveAsTable("silver.orders"))</code></pre>
+    <p>If the job reruns with the same <code>run_number</code> after a failure that happened after the commit, Delta skips the append instead of writing it twice. The same options make <code>foreachBatch</code> writes idempotent in streaming.</p>
+  </section>
+
+  <section id="kafka-write">
+    <h2>Kafka writes consumers can dedupe</h2>
+<pre><code>(alerts.select(
+     F.col("account_id").cast("string").alias("key"),                     <span class="muted"># per-account ordering</span>
+     F.to_json(F.struct(F.sha2(F.concat_ws("|", "account_id", "alert_type", "event_ts"), 256).alias("alert_id"),
+                        "*")).alias("value"))
+   .write.format("kafka")
+   .option("kafka.bootstrap.servers", brokers)
+   .option("topic", "fraud-alerts")
+   .option("kafka.acks", "all")
+   .option("kafka.compression.type", "zstd")
+   .save())</code></pre>
+    <p>The <code>alert_id</code> is derived from the data, so a replayed batch produces the same ids and consumers can drop duplicates.</p>
+  </section>
+
+  <section id="api-push">
+    <h2>API pushes with idempotency keys</h2>
+<pre><code>import pandas as pd
+TOKEN = dbutils.secrets.get("crm", "token")
+
+def push(batches):
+    import requests, json, hashlib
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+    s = requests.Session()
+    s.mount("https://", HTTPAdapter(max_retries=Retry(total=5, backoff_factor=1,
+            status_forcelist=[429, 502, 503, 504], allowed_methods=None)))   <span class="muted"># retry POSTs too: safe only with an idempotency key</span>
+    s.headers.update({"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+    try:
+        for pdf in batches:
+            out = []
+            for rec in pdf.to_dict("records"):
+                key = hashlib.sha256(f"{rec['customer_id']}|{rec['version']}".encode()).hexdigest()
+                try:
+                    r = s.post("https://crm.example.com/v2/contacts", data=json.dumps(rec, default=str),
+                               headers={"Idempotency-Key": key}, timeout=20)
+                    out.append((rec["customer_id"], r.status_code, None if r.ok else r.text[:300]))
+                except Exception as e:
+                    out.append((rec["customer_id"], -1, str(e)[:300]))
+            yield pd.DataFrame(out, columns=["customer_id", "status", "error"])
+    finally:
+        s.close()
+
+results = to_sync.repartition(5).mapInPandas(push, "customer_id string, status int, error string")
+results.write.mode("append").saveAsTable("ops.crm_sync_log")    <span class="muted"># one action: each record pushed once per run</span></code></pre>
+    <p>The <code>Idempotency-Key</code> header is a convention many APIs support (check yours). Without it, only retry POSTs the API documents as safe, and reconcile using the sync log.</p>
+  </section>
+
+  <nav class="next">
+    <a href="deep-dive.html"><span>Back</span><b>Deep dive</b></a>
+    <a href="production.html"><span>Next</span><b>Production issues</b></a>
+  </nav>
+</div></main>
+</body></html>

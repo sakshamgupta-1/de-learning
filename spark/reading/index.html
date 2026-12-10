@@ -14,8 +14,9 @@
     <a href="../data-abstractions/index.html">2 · RDD &amp; DataFrames</a>
     <a href="../execution/index.html">3 · Execution</a>
     <a href="../optimizer/index.html">4 · Optimizer &amp; AQE</a>
-    <a href="index.html" aria-current="page">5 · Reading data</a>
-    <a href="../tuning/index.html">6 · Tuning &amp; debug</a>
+    <a href="index.html" aria-current="page">5 · Reading</a>
+    <a href="../writing/index.html">6 · Writing</a>
+    <a href="../tuning/index.html">7 · Tuning</a>
   </nav>
 </div></header>
 
@@ -27,7 +28,7 @@
     <a href="examples.html">Examples</a>
     <a href="production.html">Production issues</a>
   </nav>
-  <p class="eyebrow">Spark Core · Module 5 of 6 · Overview</p>
+  <p class="eyebrow">Spark Core · Module 5 of 7 · Overview</p>
   <h1>Reading data in parallel</h1>
   <p class="lede">A Spark job is only as parallel as its first stage, and the first stage's tasks are decided by the source: file splits, JDBC ranges, Kafka partitions or the API calls you fan out. Know who decides the partitions for each source and what makes them uneven, and most "the read is slow" questions answer themselves. A 10-minute refresher.</p>
   <div class="toc">
@@ -173,7 +174,7 @@ raw.write.mode("append").saveAsTable("bronze.api_raw")</code></pre>
 
   <nav class="next">
     <a href="../optimizer/index.html"><span>Previous · Module 4</span><b>Catalyst, joins &amp; AQE</b></a>
-    <a href="../tuning/index.html"><span>Next · Module 6</span><b>Performance tuning &amp; debugging</b></a>
+    <a href="../writing/index.html"><span>Next · Module 6</span><b>Writing data in parallel</b></a>
   </nav>
 </div></main>
 <script>

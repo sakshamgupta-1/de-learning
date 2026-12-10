@@ -19,17 +19,17 @@
   <div class="wide">
     <p class="eyebrow">Interview prep library</p>
     <h1>Data engineering topics, one place</h1>
-    <p class="lede">104 data engineering interview topics across eight areas. Tick topics off as you go; progress stays in this browser. Start with the Spark Core path below.</p>
+    <p class="lede">109 data engineering interview topics across eight areas. Tick topics off as you go; progress stays in this browser. Start with the Spark Core path below.</p>
 
     <div class="summary">
-      <div><div class="big" id="pct">0<small>/104</small></div><div class="muted small">topics done</div></div>
+      <div><div class="big" id="pct">0<small>/109</small></div><div class="muted small">topics done</div></div>
       <div class="sectbars" id="sectbars"></div>
     </div>
 
     <section>
       <p class="eyebrow">Start here</p>
       <h2><a class="h-link" href="spark/index.html">Spark Core path <span aria-hidden="true">→</span></a></h2>
-      <p class="muted">A short background page and six modules, in order. Each module starts with a quick overview; deeper pages hang off it. Plan about 45–60 minutes per module.</p>
+      <p class="muted">A short background page and seven modules, in order. Each module starts with a quick overview; deeper pages hang off it. Plan about 45–60 minutes per module.</p>
       <div class="paths">
         <a class="mod" href="spark/mapreduce/index.html" data-mod="mr">
           <span class="n">Background</span><b>Hadoop &amp; MapReduce</b>
@@ -61,8 +61,13 @@
           <p>Files, JDBC, Kafka and REST APIs: who decides the read tasks, and how to keep them even.</p>
           <div class="ft"><span>≈50 min</span><span class="mc"></span></div><div class="bar"><i></i></div>
         </a>
+        <a class="mod" href="spark/writing/index.html" data-mod="write">
+          <span class="n">Module 6</span><b>Writing data in parallel</b>
+          <p>File counts and sizes, partitionBy, overwrite modes, commits, and JDBC, Kafka and API writes.</p>
+          <div class="ft"><span>≈50 min</span><span class="mc"></span></div><div class="bar"><i></i></div>
+        </a>
         <a class="mod" href="spark/tuning/index.html" data-mod="tune">
-          <span class="n">Module 6</span><b>Performance tuning &amp; debugging</b>
+          <span class="n">Module 7</span><b>Performance tuning &amp; debugging</b>
           <p>Guided debug flow, six failure scenarios, shuffle reduction, salting, partition and executor sizing.</p>
           <div class="ft"><span>≈75 min</span><span class="mc"></span></div><div class="bar"><i></i></div>
         </a>
@@ -114,7 +119,7 @@
 </main>
 
 <script>
-const M="spark/mapreduce/index.html",R="spark/data-abstractions/index.html",P="spark/data-abstractions/production.html",V="spark/data-abstractions/deep-dive.html",A="spark/architecture/index.html",D="spark/architecture/deep-dive.html",E="spark/execution/index.html",X="spark/execution/deep-dive.html",O="spark/optimizer/index.html",T="spark/tuning/index.html",TD="spark/tuning/deep-dive.html",TE="spark/tuning/examples.html",TP="spark/tuning/production.html",SF="streaming/fundamentals/index.html",SS="streaming/state/index.html",SK="streaming/sources-sinks/index.html",SO="streaming/operations/index.html",RI="spark/reading/index.html",RX="spark/reading/examples.html";
+const M="spark/mapreduce/index.html",R="spark/data-abstractions/index.html",P="spark/data-abstractions/production.html",V="spark/data-abstractions/deep-dive.html",A="spark/architecture/index.html",D="spark/architecture/deep-dive.html",E="spark/execution/index.html",X="spark/execution/deep-dive.html",O="spark/optimizer/index.html",T="spark/tuning/index.html",TD="spark/tuning/deep-dive.html",TE="spark/tuning/examples.html",TP="spark/tuning/production.html",SF="streaming/fundamentals/index.html",SS="streaming/state/index.html",SK="streaming/sources-sinks/index.html",SO="streaming/operations/index.html",RI="spark/reading/index.html",RX="spark/reading/examples.html",WI="spark/writing/index.html",WP="spark/writing/production.html",WD="spark/writing/deep-dive.html";
 const GROUPS=[
  {id:"spark",name:"Spark core",items:[
   ["Spark architecture: driver, executors, cluster manager",A+"#components","arch"],
@@ -150,7 +155,12 @@ const GROUPS=[
   ["File splits, non-splittable formats and small files at read time",RI+"#files","read"],
   ["Distributed REST API ingestion (mapPartitions / mapInPandas)",RI+"#apis","read"],
   ["Batch reads from Kafka: offset ranges and partitions",RI+"#kafka","read"],
-  ["Choosing a read strategy per source (pushdown, extracts, federation)",RI+"#strategy","read"]]},
+  ["Choosing a read strategy per source (pushdown, extracts, federation)",RI+"#strategy","read"],
+  ["Controlling output files: count, size and partitionBy",WI+"#files","write"],
+  ["Skewed writes and hot partition values",WP+"#skewed-write","write"],
+  ["Write commit protocols: committers, object storage and Delta atomicity",WD+"#commit-protocols","write"],
+  ["Parallel JDBC writes: batchsize, connections and upserts",WD+"#jdbc-write","write"],
+  ["Idempotent writes to external systems (JDBC, Kafka, APIs)",WI+"#targets","write"]]},
  {id:"stream",name:"Structured Streaming",items:[
   ["Different output modes in Structured Streaming",SF+"#output-modes","sfun"],
   ["How to handle late data in Structured Streaming",SS+"#watermarks","sstate"],
@@ -181,7 +191,7 @@ const GROUPS=[
   ["Lakeflow expectations (warn, drop, fail)"],
   ["Hive Metastore to Unity Catalog migration approach"],
   ["Databricks Asset Bundles for CI/CD"],
-  ["Dynamic partition overwrite vs Delta replaceWhere"],
+  ["Dynamic partition overwrite vs Delta replaceWhere",WI+"#overwrite"],
   ["AUTO CDC FROM SNAPSHOT (CDC from periodic full extracts)"]]},
  {id:"iceberg",name:"Table & file formats",items:[
   ["Iceberg metadata layers (metadata.json, manifest list, manifests)"],

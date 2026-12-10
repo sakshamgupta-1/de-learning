@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Writing Data in Parallel: Deep Dive</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<link rel="stylesheet" href="../../styles.css">
+</head><body>
+<header class="top"><div class="top-in">
+  <a class="brand" href="../../index.html"><i></i>DE Learning</a>
+  <nav class="mods" aria-label="Spark Core modules">
+    <a href="../../index.html">Hub</a>
+    <a href="../mapreduce/index.html">Background</a>
+    <a href="../architecture/index.html">1 · Architecture</a>
+    <a href="../data-abstractions/index.html">2 · RDD &amp; DataFrames</a>
+    <a href="../execution/index.html">3 · Execution</a>
+    <a href="../optimizer/index.html">4 · Optimizer &amp; AQE</a>
+    <a href="../reading/index.html">5 · Reading</a>
+    <a href="index.html" aria-current="page">6 · Writing</a>
+    <a href="../tuning/index.html">7 · Tuning</a>
+  </nav>
+</div></header>
+
+<main class="page"><div class="wrap">
+  <nav class="crumbs" aria-label="Breadcrumb"><a href="../../index.html">Hub</a><span class="sep">›</span><a href="../index.html">Spark Core</a><span class="sep">›</span><a href="index.html">Writing data in parallel</a><span class="sep">›</span><span aria-current="page">Deep dive</span></nav>
+  <nav class="mtabs" aria-label="Module pages">
+    <a href="index.html">Overview</a>
+    <a href="deep-dive.html" aria-current="page">Deep dive</a>
+    <a href="examples.html">Examples</a>
+    <a href="production.html">Production issues</a>
+  </nav>
+  <p class="eyebrow">Spark Core · Module 6 of 7 · Deep dive</p>
+  <h1>How writes really happen</h1>
+  <p class="lede">What a write task does, every lever for file count and size, overwrite semantics in detail, how commits work on HDFS, S3 and Delta, Parquet layout choices, and the internals of JDBC, Kafka and API writes.</p>
+  <div class="toc">
+    <a href="#write-tasks">Write tasks</a><a href="#sizing">File sizing levers</a><a href="#overwrite-detail">Overwrite semantics</a><a href="#commit-protocols">Commit protocols</a><a href="#layout">Parquet layout</a><a href="#jdbc-write">JDBC writes</a><a href="#kafka-api">Kafka and API sinks</a><a href="#check">Check yourself</a>
+  </div>
+
+  <section id="write-tasks">
+    <h2>What a write task does</h2>
+    <ol class="rail">
+      <li><div><b>Plan.</b> The write becomes the last operator of the final stage (<code>InsertIntoHadoopFsRelationCommand</code>, or a Delta / JDBC write node). Its tasks are that stage's partitions.</div></li>
+      <li><div><b>Write.</b> For a partitioned write, each task sorts its rows by the partition columns so it keeps only one file open at a time, then writes one file per partition value it holds, starting a new file every <code>maxRecordsPerFile</code> rows if set.</div></li>
+      <li><div><b>Task commit.</b> Each task's files are committed by the output committer (moved into place, or recorded for the job commit).</div></li>
+      <li><div><b>Job commit.</b> The driver finalises the job: renames or records everything, writes <code>_SUCCESS</code> for plain files, or one transaction log entry for Delta.</div></li>
+    </ol>
+    <p>Task retries and speculative tasks write their own attempt files; the committer is what keeps only one attempt's output.</p>
+  </section>
+
+  <section id="sizing">
+    <h2>File sizing levers</h2>
+    <div class="tbl"><table>
+      <thead><tr><th>Lever</th><th>Effect</th><th>Cost</th></tr></thead>
+      <tbody>
+        <tr><td><code>repartition(n)</code></td><td>n tasks of even size → about n files per folder they touch</td><td>A shuffle</td></tr>
+        <tr><td><code>repartition("col")</code> / <code>repartition(n, "col")</code></td><td>Each partition value in one task → one file per folder</td><td>A shuffle; skew on hot values</td></tr>
+        <tr><td><code>coalesce(n)</code></td><td>Merges partitions without a shuffle → fewer files</td><td>Shrinks the parallelism of the whole last stage</td></tr>
+        <tr><td><code>maxRecordsPerFile</code></td><td>Caps rows per file</td><td>None, but doesn't spread work between tasks</td></tr>
+        <tr><td><code>REBALANCE</code> hint (Spark 3.2+, AQE)</td><td>AQE splits big and merges small partitions to the advisory size before the write</td><td>A shuffle</td></tr>
+        <tr><td>Delta optimized writes</td><td>Shuffle by partition value, bin into right-sized files</td><td>A shuffle</td></tr>
+        <tr><td>Delta auto-compaction / <code>OPTIMIZE</code></td><td>Compacts small files after the write</td><td>A second write of the data</td></tr>
+      </tbody></table></div>
+    <p>A salted repartition spreads a hot value across tasks while keeping files per folder bounded: <code>repartition("country", (F.rand() * 8).cast("int"))</code> writes up to 8 files per country, from up to 8 tasks.</p>
+  </section>
+
+  <section id="overwrite-detail">
+    <h2>Overwrite semantics in detail</h2>
+    <ul>
+      <li><b>Static</b> (<code>spark.sql.sources.partitionOverwriteMode=static</code>, the default): <code>mode("overwrite")</code> on a path deletes everything under it. <code>INSERT OVERWRITE … PARTITION (dt='2026-12-09')</code> with an explicit partition spec replaces just that partition.</li>
+      <li><b>Dynamic</b>: only partitions that appear in the new data are replaced. Set per write with <code>.option("partitionOverwriteMode", "dynamic")</code>. Supported for file tables and, on recent versions, Delta.</li>
+      <li><b>Delta <code>replaceWhere</code></b>: an arbitrary predicate on any columns (not just partitions). Delta deletes matching rows and inserts the new ones in one commit, and by default fails the write if a new row doesn't match the predicate, so you can't silently write outside the slice.</li>
+      <li><b>Empty input</b>: dynamic overwrite of an empty DataFrame replaces nothing; a static overwrite replaces everything with nothing. Guard reruns with a row-count check.</li>
+      <li>On Delta, every overwrite is a new table version, so a mistaken overwrite can be undone with <code>RESTORE TABLE … TO VERSION AS OF n</code> (within the retention period).</li>
+    </ul>
+  </section>
+
+  <section id="commit-protocols">
+    <h2>Commit protocols</h2>
+    <div class="tbl"><table>
+      <thead><tr><th>Target</th><th>How output becomes visible</th><th>Failure behaviour</th></tr></thead>
+      <tbody>
+        <tr><td>HDFS, <code>FileOutputCommitter</code> v1</td><td>Task output renamed to a job folder, then renamed into place at job commit</td><td>Atomic-ish (renames are cheap and atomic on HDFS); slow job commit with many files</td></tr>
+        <tr><td><code>FileOutputCommitter</code> v2</td><td>Task output renamed straight into place at task commit</td><td>Faster, but a failed job leaves partial output visible</td></tr>
+        <tr><td>S3 with the classic committers</td><td>"Rename" = copy + delete per file</td><td>Very slow commits; partial output possible; avoid</td></tr>
+        <tr><td>S3A committers (magic, staging; Hadoop 3)</td><td>Multipart uploads completed at job commit</td><td>Fast; nothing visible until commit</td></tr>
+        <tr><td>Databricks, non-Delta files</td><td>Databricks' transactional commit protocol (DBIO)</td><td>Readers on Databricks see committed files only</td></tr>
+        <tr><td>Delta / Iceberg</td><td>Data files written anywhere; one log commit (Delta) or metadata pointer swap (Iceberg) publishes them</td><td>Atomic; orphaned files ignored, removed by VACUUM / orphan-file cleanup</td></tr>
+      </tbody></table></div>
+    <p>Concurrent writers to one Delta table use optimistic concurrency: the second commit is checked against what the first changed and either succeeds or fails with a conflict exception (for example <code>ConcurrentAppendException</code>), which you retry.</p>
+  </section>
+
+  <section id="layout">
+    <h2>Parquet layout choices</h2>
+    <ul>
+      <li><b>Row group size</b> (<code>parquet.block.size</code>, 128 MB): the unit a reader can skip with min/max statistics and the unit a reader's task gets. Very large row groups reduce read parallelism (<a href="../reading/deep-dive.html#file-splits">Module 5</a>).</li>
+      <li><b>Compression</b>: snappy by default; zstd usually compresses smaller at similar speed (<code>spark.sql.parquet.compression.codec</code>).</li>
+      <li><b>Sort within partitions before writing</b> on common filter columns: tighter min/max per row group means more skipping, and similar values compress better. On Delta, liquid clustering or Z-ORDER does this across files.</li>
+      <li><b>Dictionary encoding</b> works per column chunk; low-cardinality columns sorted together become tiny.</li>
+    </ul>
+  </section>
+
+  <section id="jdbc-write">
+    <h2>JDBC writes</h2>
+    <div class="tbl"><table>
+      <thead><tr><th>Option</th><th>Effect</th></tr></thead>
+      <tbody>
+        <tr><td><code>numPartitions</code></td><td>Maximum concurrent connections: if the DataFrame has more partitions, Spark coalesces to this many before writing</td></tr>
+        <tr><td><code>batchsize</code></td><td>Rows per JDBC batch (default 1,000). Larger batches mean fewer round trips; some drivers need a URL flag to send real bulk inserts (for example MySQL's <code>rewriteBatchedStatements=true</code>)</td></tr>
+        <tr><td><code>isolationLevel</code></td><td>Transaction isolation per task (default READ_UNCOMMITTED); each task's inserts are committed as one transaction where the driver supports it</td></tr>
+        <tr><td><code>truncate</code></td><td>With <code>mode("overwrite")</code>, TRUNCATE instead of DROP + CREATE, keeping the table definition, indexes and grants</td></tr>
+        <tr><td><code>createTableColumnTypes</code>, <code>createTableOptions</code></td><td>Column types and table options if Spark creates the table</td></tr>
+      </tbody></table></div>
+    <ul>
+      <li><b>No upsert mode.</b> For updates, write to a staging table, then run a MERGE (or INSERT … ON CONFLICT) inside the database, ideally in one transaction.</li>
+      <li><b>Bulk loaders beat JDBC inserts</b> for large volumes: write files and use <code>COPY</code> (PostgreSQL, Snowflake, Redshift) or a vendor Spark connector with bulk mode.</li>
+      <li><b>Indexes and constraints</b> on the target slow inserts; for full reloads, load into a fresh table and swap.</li>
+    </ul>
+  </section>
+
+  <section id="kafka-api">
+    <h2>Kafka and API sinks</h2>
+    <ul>
+      <li><b>Kafka</b>: the DataFrame needs a <code>value</code> column, optionally <code>key</code>, <code>topic</code>, <code>headers</code>. The producer's partitioner hashes the key, so all messages for one key stay ordered in one partition, and a hot key makes a hot partition. Producer settings pass through as <code>kafka.*</code> options (<code>kafka.acks</code>, <code>kafka.linger.ms</code>, <code>kafka.compression.type</code>). Delivery is at-least-once.</li>
+      <li><b>APIs</b>: the same fan-out as reads (<a href="../reading/examples.html#api">Module 5</a>), with POSTs. Send an idempotency key (for example a hash of the record's business key and version) if the API supports one, keep concurrency under the rate limit, and write a status row per record so failures can be retried selectively.</li>
+    </ul>
+  </section>
+
+  <section id="check">
+    <h2>Check yourself</h2>
+    <div class="qa">
+      <details><summary>Why does <code>FileOutputCommitter</code> v2 commit faster, and what does it give up?</summary><div>It moves each task's output into the final location at task commit, so the job commit has little to do. If the job then fails, the output of tasks that did commit is already visible: there's no all-or-nothing.</div></details>
+      <details><summary>A Delta overwrite wrote the wrong data an hour ago. How do you recover?</summary><div>Every write is a version: <code>RESTORE TABLE t TO VERSION AS OF n</code> (or <code>TIMESTAMP AS OF</code>) brings back the earlier state, as long as VACUUM hasn't removed its files.</div></details>
+      <details><summary>Your JDBC write has 400 partitions but <code>numPartitions=16</code>. What happens?</summary><div>Spark coalesces to 16 partitions before writing, so at most 16 connections insert at once. The coalesce has no shuffle, so the stage before it also runs with 16 tasks.</div></details>
+    </div>
+  </section>
+
+  <nav class="next">
+    <a href="index.html"><span>Back</span><b>Overview</b></a>
+    <a href="examples.html"><span>Next</span><b>Examples</b></a>
+  </nav>
+</div></main>
+</body></html>
